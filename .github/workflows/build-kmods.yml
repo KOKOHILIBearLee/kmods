@@ -1,0 +1,171 @@
+name: build-kmods
+
+# 为 ImmortalWrt SNAPSHOT r0-fd1d588 (kernel 6.18.66) 编译缺失的内核模块
+#   目标: kmod-tcp-bbr (BBR 拥塞控制) + kmod-it87-wdt (IT8625 硬件看门狗)
+#
+# 已实测确认的前提:
+#   - CONFIG_MODVERSIONS 未开启 -> 不需要 Module.symvers
+#   - CONFIG_MODULE_SIG 未开启  -> 不需要签名
+#   - CONFIG_WATCHDOG_CORE=y    -> watchdog.ko 内建, 符号已导出
+#   - vermagic 目标: 6.18.66 SMP mod_unload
+#   - 源码 commit: fd1d588c866204832bd7dbefd1c22add17128454
+#
+# 用法: Actions 页面 -> build-kmods -> Run workflow
+#       stage 参数:
+#         full  = 从零编译(工具链+内核+模块), 约 3-5 小时, 可能超时
+#         kmod  = 复用 stage1 的 artifact 只编模块, 约 20 分钟
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: '编译阶段'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - kmod
+      commit:
+        description: 'ImmortalWrt commit'
+        required: false
+        default: 'fd1d588c866204832bd7dbefd1c22add17128454'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+
+    steps:
+      - name: 环境信息
+        run: |
+          echo "stage: ${{ github.event.inputs.stage }}"
+          echo "commit: ${{ github.event.inputs.commit }}"
+          echo "cores: $(nproc)"
+          free -h
+          df -h /
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libncursesw5-dev libssl-dev python3 \
+            python3-distutils rsync unzip zlib1g-dev file wget subversion \
+            device-tree-compiler swig libelf-dev
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          repository: immortalwrt/immortalwrt
+          ref: ${{ github.event.inputs.commit }}
+          path: openwrt
+          fetch-depth: 1
+
+      - name: 恢复编译缓存 (复用 stage1 产物)
+        if: github.event.inputs.stage == 'kmod'
+        uses: actions/download-artifact@v4
+        with:
+          name: openwrt-built
+          path: openwrt
+
+      - name: 拉取 feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+
+      - name: 生成配置
+        run: |
+          cd openwrt
+          make defconfig
+          {
+            echo "CONFIG_TARGET_x86=y"
+            echo "CONFIG_TARGET_x86_64=y"
+            echo "CONFIG_TARGET_x86_64_Generic=y"
+            echo "CONFIG_PACKAGE_kmod-tcp-bbr=m"
+            echo "CONFIG_PACKAGE_kmod-it87-wdt=m"
+          } >> .config
+          make defconfig
+
+          echo "===== 目标模块是否启用 ====="
+          grep -E 'CONFIG_PACKAGE_kmod-(tcp-bbr|it87-wdt)=' .config || echo "!! 未启用"
+          echo "===== 内核关键项 ====="
+          grep -E '^CONFIG_(SMP|PREEMPT_NONE|MODULE_UNLOAD|MODVERSIONS|MODULE_SIG|WATCHDOG_CORE|TCP_CONG_BBR)=' .config || true
+
+      - name: 编译 (full 模式: 全量)
+        if: github.event.inputs.stage == 'full'
+        run: |
+          cd openwrt
+          make -j$(nproc) V=s 2>&1 | tail -100
+
+      - name: 编译 (kmod 模式: 仅模块)
+        if: github.event.inputs.stage == 'kmod'
+        run: |
+          cd openwrt
+          make package/kernel/linux/compile -j$(nproc) V=s 2>&1 | tail -80
+
+      - name: 打包已编译目录 (供下次复用)
+        if: github.event.inputs.stage == 'full'
+        run: |
+          cd openwrt
+          # 只保留编译产物, 丢弃源码以缩小体积
+          tar -czf /tmp/openwrt-built.tar.gz \
+            --exclude='.git' \
+            --exclude='build_dir/host' \
+            --exclude='build_dir/toolchain-*/gcc-*/' \
+            build_dir staging_dir .config 2>/dev/null || \
+          tar -czf /tmp/openwrt-built.tar.gz build_dir staging_dir .config
+          ls -lh /tmp/openwrt-built.tar.gz
+
+      - name: 上传编译缓存
+        if: github.event.inputs.stage == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-built
+          path: /tmp/openwrt-built.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+      - name: 收集 kmod 产物
+        run: |
+          cd openwrt
+          mkdir -p /tmp/out
+
+          echo "===== 查找 .ko ====="
+          for name in tcp_bbr it87_wdt; do
+            f=$(find build_dir -name "$name.ko" 2>/dev/null | head -1)
+            if [ -n "$f" ]; then
+              echo "found $name: $f"
+              cp "$f" /tmp/out/
+            else
+              echo "!! 未找到 $name.ko"
+            fi
+          done
+
+          echo "===== 查找 apk ====="
+          find bin -name '*tcp-bbr*.apk' -o -name '*it87-wdt*.apk' 2>/dev/null | while read f; do
+            echo "pkg: $f"
+            cp "$f" /tmp/out/
+          done
+
+          echo
+          echo "===== vermagic 校验 (必须 6.18.66 SMP mod_unload) ====="
+          for f in /tmp/out/*.ko; do
+            [ -f "$f" ] || continue
+            echo "--- $(basename $f) ---"
+            strings "$f" | grep -m1 'vermagic=' || echo "  无 vermagic"
+            echo -n "  __crc_ (应为0): "
+            strings "$f" | grep -c '__crc_' || true
+          done
+
+          echo
+          echo "===== 产物列表 ====="
+          ls -la /tmp/out/
+
+      - name: 上传 kmod
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmods-6.18.66
+          path: /tmp/out/*
+          if-no-files-found: error
+          retention-days: 30
