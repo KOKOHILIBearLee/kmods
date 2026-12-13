@@ -1,4 +1,4 @@
-﻿name: build-kmods
+name: build-kmods
 
 # 为 ImmortalWrt SNAPSHOT r0-fd1d588 (kernel 6.18.66) 编译缺失的内核模块
 #   目标: kmod-tcp-bbr (BBR 拥塞控制) + kmod-it87-wdt (IT8625 硬件看门狗)
